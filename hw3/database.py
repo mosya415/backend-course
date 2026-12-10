@@ -6,6 +6,8 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 
+from storage.prediction_cache import PredictionCache, open_redis
+
 logger = logging.getLogger(__name__)
 DEFAULT_DATABASE_URL = "postgresql://postgres@localhost:5435/hw"
 
@@ -22,8 +24,9 @@ def open_pool() -> asyncpg.Pool:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with open_pool() as pool:
+    async with open_pool() as pool, open_redis() as redis:
         app.state.db_pool = pool
+        app.state.prediction_cache = PredictionCache(redis)
         yield
 
 

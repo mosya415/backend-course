@@ -37,7 +37,7 @@ class PredictRequest(BaseModel):
 )
 async def predict(payload: PredictRequest, background_tasks: BackgroundTasks) -> bool:
     try:
-        result = moderation.predict_violation(Listing(**payload.model_dump()))
+        result = await moderation.evaluate(Listing(**payload.model_dump()))
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", payload.item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
@@ -69,7 +69,7 @@ async def simple_predict(
         raise HTTPException(status_code=404, detail="Item not found")
 
     try:
-        result = moderation.predict_violation(listing)
+        result = await moderation.evaluate(listing)
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc

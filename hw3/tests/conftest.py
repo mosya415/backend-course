@@ -1,4 +1,7 @@
 import os
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from pathlib import Path
 import subprocess
 import sys
@@ -13,6 +16,8 @@ import pytest_asyncio
 
 from database import DEFAULT_DATABASE_URL, get_connection
 from main import app
+from services import moderation
+from storage.prediction_cache import PredictionCache, get_prediction_cache
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -68,12 +73,30 @@ async def db_connection(database_schema):
             await connection.close()
 
 
+@pytest.fixture(autouse=True)
+def disable_model_delay(monkeypatch):
+    monkeypatch.setattr(moderation, "prediction_delay", lambda: 0)
+
+
+@pytest.fixture
+def cache_stub():
+    cache = AsyncMock(spec=PredictionCache)
+    cache.get.return_value = None
+    return cache
+
+
 @pytest_asyncio.fixture
-async def db_client(db_connection):
+async def db_client(db_connection, cache_stub, monkeypatch):
     async def isolated_connection():
         yield db_connection
 
+    @asynccontextmanager
+    async def acquire(**_):
+        yield db_connection
+
+    monkeypatch.setattr(app.state, "db_pool", SimpleNamespace(acquire=acquire), raising=False)
     app.dependency_overrides[get_connection] = isolated_connection
+    app.dependency_overrides[get_prediction_cache] = lambda: cache_stub
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -81,6 +104,7 @@ async def db_client(db_connection):
             yield client
     finally:
         app.dependency_overrides.pop(get_connection, None)
+        app.dependency_overrides.pop(get_prediction_cache, None)
 
 
 @pytest.fixture
@@ -108,11 +132,12 @@ def db_listing_factory(db_connection):
 
 
 @pytest_asyncio.fixture
-async def db_client_without_database():
+async def db_client_without_database(cache_stub):
     async def no_connection():
         yield None
 
     app.dependency_overrides[get_connection] = no_connection
+    app.dependency_overrides[get_prediction_cache] = lambda: cache_stub
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test"
@@ -120,3 +145,4 @@ async def db_client_without_database():
             yield client
     finally:
         app.dependency_overrides.pop(get_connection, None)
+        app.dependency_overrides.pop(get_prediction_cache, None)

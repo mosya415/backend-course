@@ -68,12 +68,17 @@ async def process_event(connection, event: Event) -> None:
             if listing is None:
                 raise PermanentModerationError("Item not found")
             try:
-                result = moderation.predict_violation(listing)
+                result = await moderation.evaluate(listing)
             except (TimeoutError, TemporaryModerationError, PermanentModerationError):
                 raise
             except Exception as exc:
                 logger.exception("Prediction failed for task %s", event.task_id)
                 raise PermanentModerationError("Prediction failed") from exc
+            open_item = await connection.fetchval(
+                "SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE", event.item_id,
+            )
+            if open_item is None:
+                raise PermanentModerationError("Item is closed or missing")
             await connection.execute(
                 """UPDATE moderation_results
                    SET status = 'completed', is_violation = $2, processed_at = now()
