@@ -4,9 +4,11 @@ from fastapi.responses import JSONResponse
 
 from database import lifespan
 from routers.moderation import router
+from routers.moderation_tasks import router as task_router
 
 app = FastAPI(title="Сервис модерации объявлений", lifespan=lifespan)
 app.include_router(router)
+app.include_router(task_router)
 
 
 @app.get("/")

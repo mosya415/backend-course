@@ -10,15 +10,19 @@ logger = logging.getLogger(__name__)
 DEFAULT_DATABASE_URL = "postgresql://postgres@localhost:5435/hw"
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    async with asyncpg.create_pool(
+def open_pool() -> asyncpg.Pool:
+    return asyncpg.create_pool(
         os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL),
         min_size=0,
         max_size=10,
         timeout=5,
         command_timeout=5,
-    ) as pool:
+    )
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async with open_pool() as pool:
         app.state.db_pool = pool
         yield
 

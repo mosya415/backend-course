@@ -1,0 +1,4 @@
+# Replace /srv/backend-course with the checkout path. Create logs/ before installing cron.
+# Provide PostgreSQL credentials via the service user's ~/.pgpass (mode 0600).
+*/5 * * * * cd /srv/backend-course/hw3 && /srv/backend-course/hw3/.venv/bin/python -m jobs.moderation_monitor >> /srv/backend-course/hw3/logs/cron.log 2>&1
+17 3 * * * cd /srv/backend-course/hw3 && /srv/backend-course/hw3/.venv/bin/python -m jobs.outbox_cleanup >> /srv/backend-course/hw3/logs/cron.log 2>&1

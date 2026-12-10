@@ -105,3 +105,18 @@ def db_listing_factory(db_connection):
         return user, item
 
     return create_listing
+
+
+@pytest_asyncio.fixture
+async def db_client_without_database():
+    async def no_connection():
+        yield None
+
+    app.dependency_overrides[get_connection] = no_connection
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.pop(get_connection, None)

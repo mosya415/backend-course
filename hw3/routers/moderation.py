@@ -2,13 +2,14 @@ import logging
 from typing import Annotated
 
 import asyncpg
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from database import get_connection
 from models import Listing
 from repositories.listings import ListingRepository
 from services import moderation
+from services.audit import audit_prediction
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -34,12 +35,14 @@ class PredictRequest(BaseModel):
         500: {"description": "Внутренняя ошибка сервиса"},
     },
 )
-async def predict(payload: PredictRequest) -> bool:
+async def predict(payload: PredictRequest, background_tasks: BackgroundTasks) -> bool:
     try:
-        return moderation.predict_violation(Listing(**payload.model_dump()))
+        result = moderation.predict_violation(Listing(**payload.model_dump()))
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", payload.item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
+    background_tasks.add_task(audit_prediction, payload.item_id, result, "/predict")
+    return result
 
 
 @router.post(
@@ -54,6 +57,7 @@ async def predict(payload: PredictRequest) -> bool:
 async def simple_predict(
     item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
     connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+    background_tasks: BackgroundTasks,
 ) -> bool:
     try:
         listing = await ListingRepository(connection).get_for_prediction(item_id)
@@ -65,7 +69,9 @@ async def simple_predict(
         raise HTTPException(status_code=404, detail="Item not found")
 
     try:
-        return moderation.predict_violation(listing)
+        result = moderation.predict_violation(listing)
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
+    background_tasks.add_task(audit_prediction, item_id, result, "/simple_predict")
+    return result
