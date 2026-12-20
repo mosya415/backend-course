@@ -1,25 +1,9 @@
 import json
-import os
 from collections.abc import Iterable
 
 from fastapi import Request
 from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
-
-DEFAULT_REDIS_URL = "redis://localhost:6379/0"
-
-
-def open_redis() -> Redis:
-    return Redis.from_url(
-        os.getenv("REDIS_URL", DEFAULT_REDIS_URL),
-        decode_responses=True,
-        socket_connect_timeout=0.5,
-        socket_timeout=0.5,
-        retry=Retry(NoBackoff(), retries=0),
-        max_connections=20,
-    )
-
+from clients.redis import open_redis
 
 class PredictionCache:
     # Терминальные результаты неизменяемы до закрытия объявления. Пять минут
@@ -63,3 +47,27 @@ class PredictionCache:
 
 def get_prediction_cache(request: Request) -> PredictionCache:
     return request.app.state.prediction_cache
+
+
+class ListingCache:
+    # Includes both boolean values; short TTL bounds staleness for direct DB edits.
+    TTL_SECONDS = 300
+
+    def __init__(self, client: Redis, prefix: str = "moderation:listing:v1"):
+        self.client = client
+        self.prefix = prefix
+
+    def key(self, item_id: int) -> str:
+        return f"{self.prefix}:{item_id}"
+
+    async def get(self, item_id: int) -> bool | None:
+        raw = await self.client.get(self.key(item_id))
+        if raw in {"0", "1"}:
+            return raw == "1"
+        return None
+
+    async def set(self, item_id: int, result: bool) -> None:
+        await self.client.set(self.key(item_id), "1" if result else "0", ex=self.TTL_SECONDS)
+
+    async def delete(self, item_id: int) -> None:
+        await self.client.delete(self.key(item_id))

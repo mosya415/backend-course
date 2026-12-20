@@ -9,6 +9,7 @@ from redis.exceptions import ConnectionError
 
 from main import app
 from repositories.moderation_tasks import TaskRepository, enqueue
+from storage.moderation_postgres import ModerationPostgres
 from storage.prediction_cache import PredictionCache, get_prediction_cache, open_redis
 
 
@@ -23,19 +24,19 @@ def finished():
 
 
 @pytest.fixture
-def repository_parts(cache_stub):
+def repository_parts(cache_stub, listing_cache_stub):
     @asynccontextmanager
     async def transaction():
         yield
 
-    connection = SimpleNamespace(fetchrow=AsyncMock(), transaction=transaction)
+    connection = SimpleNamespace(fetchrow=AsyncMock(), fetchval=AsyncMock(), fetch=AsyncMock(), transaction=transaction)
 
     @asynccontextmanager
     async def acquire(**_):
         yield connection
 
     pool = SimpleNamespace(acquire=Mock(side_effect=acquire))
-    return TaskRepository(pool, cache_stub), pool, connection
+    return TaskRepository(ModerationPostgres(pool), cache_stub, listing_cache_stub), pool, connection
 
 
 async def test_cache_hit_does_not_acquire_connection(repository_parts, cache_stub, finished):
@@ -171,3 +172,36 @@ async def test_close_validates_id(db_client_without_database, item_id):
 @pytest.mark.integration
 async def test_close_unknown_item(db_client):
     assert (await db_client.post("/close", params={"item_id": 2_147_483_647})).status_code == 404
+
+
+async def test_close_invalidates_only_deleted_results(repository_parts, cache_stub, listing_cache_stub):
+    repo, _, connection = repository_parts
+    connection.fetchval.return_value = 9
+    connection.fetch.return_value = [{"id": 17}, {"id": 29}]
+
+    assert await repo.close_item(9)
+    cache_stub.delete.assert_awaited_once_with([17, 29])
+    listing_cache_stub.delete.assert_awaited_once_with(9)
+
+
+@pytest.mark.integration
+async def test_simple_predict_warms_redis_and_close_invalidates_listing(
+    db_client, db_listing_factory, real_cache,
+):
+    from storage.prediction_cache import ListingCache
+
+    listing_cache = ListingCache(real_cache.client, f"{real_cache.prefix}:listing")
+    app.state.listing_cache = listing_cache
+    _, item = await db_listing_factory(verified=True)
+    target = f"/simple_predict?item_id={item.id}"
+    assert (await db_client.post(target)).json() is False
+    assert await listing_cache.get(item.id) is False
+    pool = app.state.db_pool
+    app.state.db_pool = SimpleNamespace(acquire=Mock(side_effect=AssertionError("cache hit queried PostgreSQL")))
+    try:
+        assert (await db_client.post(target)).json() is False
+    finally:
+        app.state.db_pool = pool
+    assert (await db_client.post(f"/close?item_id={item.id}")).status_code == 204
+    assert await listing_cache.get(item.id) is None
+    assert (await db_client.post(target)).status_code == 404

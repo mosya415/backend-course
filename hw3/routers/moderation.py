@@ -1,15 +1,14 @@
 import logging
 from typing import Annotated
 
-import asyncpg
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from database import get_connection
+from database import DatabaseUnavailable
 from models import Listing
-from repositories.listings import ListingRepository
-from services import moderation
 from services.audit import audit_prediction
+from services.listing_prediction import UnknownListing, predict_by_id
+from services.moderation import ModelBusy, ModelError, ModelTimedOut
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -27,51 +26,42 @@ class PredictRequest(BaseModel):
     images_qty: Annotated[int, Field(ge=0)]
 
 
-@router.post(
-    "/predict",
-    response_model=bool,
-    responses={
-        400: {"description": "Некорректное тело запроса"},
-        500: {"description": "Внутренняя ошибка сервиса"},
-    },
-)
-async def predict(payload: PredictRequest, background_tasks: BackgroundTasks) -> bool:
+def model_error(exc: ModelBusy | ModelTimedOut | ModelError) -> HTTPException:
+    if isinstance(exc, ModelBusy):
+        return HTTPException(503, "Model is busy. Try again shortly.", headers={"Retry-After": "1"})
+    return HTTPException(503, "Model unavailable. Use /async_predict to submit the item for moderation.")
+
+
+@router.post("/predict", response_model=bool)
+async def predict(payload: PredictRequest, request: Request, background_tasks: BackgroundTasks) -> bool:
     try:
-        result = await moderation.evaluate(Listing(**payload.model_dump()))
+        result = await request.app.state.sync_model.predict(Listing(**payload.model_dump()))
+    except (ModelBusy, ModelTimedOut, ModelError) as exc:
+        raise model_error(exc) from exc
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", payload.item_id)
-        raise HTTPException(status_code=500, detail="Internal server error") from exc
+        raise HTTPException(500, "Internal server error") from exc
     background_tasks.add_task(audit_prediction, payload.item_id, result, "/predict")
     return result
 
 
-@router.post(
-    "/simple_predict",
-    response_model=bool,
-    responses={
-        400: {"description": "Некорректный item_id"},
-        404: {"description": "Объявление не найдено"},
-        500: {"description": "Внутренняя ошибка сервиса"},
-    },
-)
+@router.post("/simple_predict", response_model=bool)
 async def simple_predict(
     item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
-    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+    request: Request,
     background_tasks: BackgroundTasks,
 ) -> bool:
+    state = request.app.state
     try:
-        listing = await ListingRepository(connection).get_for_prediction(item_id)
-    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
-        logger.exception("Unable to load listing %s", item_id)
-        raise HTTPException(status_code=500, detail="Internal server error") from exc
-
-    if listing is None:
-        raise HTTPException(status_code=404, detail="Item not found")
-
-    try:
-        result = await moderation.evaluate(listing)
+        result = await predict_by_id(state.db_pool, state.listing_cache, state.sync_model, item_id)
+    except UnknownListing as exc:
+        raise HTTPException(404, "Item not found") from exc
+    except DatabaseUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    except (ModelBusy, ModelTimedOut, ModelError) as exc:
+        raise model_error(exc) from exc
     except Exception as exc:
         logger.exception("Moderation failed for listing %s", item_id)
-        raise HTTPException(status_code=500, detail="Internal server error") from exc
+        raise HTTPException(500, "Internal server error") from exc
     background_tasks.add_task(audit_prediction, item_id, result, "/simple_predict")
     return result

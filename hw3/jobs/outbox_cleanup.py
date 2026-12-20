@@ -1,7 +1,7 @@
 import asyncio
 import logging
 
-from database import open_pool
+from clients.postgres import open_pool
 
 CLEANUP_LOCK = 600_607_021
 logger = logging.getLogger(__name__)

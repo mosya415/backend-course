@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from observability.tracing import trace_id
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ def audit_prediction(item_id: int, result: bool, endpoint: str) -> None:
             "item_id": item_id,
             "is_violation": result,
             "endpoint": endpoint,
+            "trace_id": trace_id.get(),
         })
     except OSError:
         logger.exception("Cannot append prediction audit")

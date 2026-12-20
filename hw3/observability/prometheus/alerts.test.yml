@@ -1,0 +1,28 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 5s
+tests:
+  - interval: 5s
+    input_series:
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="200"}'
+        values: '0+80x36'
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="503"}'
+        values: '0+20x36'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts:
+          - exp_labels: {severity: page}
+            exp_annotations:
+              summary: Simple Predict is burning its availability budget
+              description: The 1h and 5m error rates both exceed 7.2%.
+  - interval: 5s
+    input_series:
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="200"}'
+        values: '0+99x80'
+      - series: 'http_requests_total{job="api",method="POST",path="/simple_predict",status="503"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts: []

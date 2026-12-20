@@ -7,14 +7,18 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 import asyncpg
-from aiokafka import AIOKafkaConsumer, TopicPartition
+from aiokafka import TopicPartition
 from aiokafka.errors import KafkaError
+from prometheus_client import start_http_server
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from database import open_pool
-from jobs.kafka import bootstrap_servers, producer_client, stop_on_signals, wait_or_stop
+from clients.kafka import consumer_client, producer_client
+from clients.postgres import DatabaseUnavailable, acquire_connection, open_pool
+from jobs.kafka import stop_on_signals, wait_or_stop
 from repositories.listings import ListingRepository
-from repositories.moderation_tasks import DLQ_TOPIC, REQUEST_TOPIC
+from observability.metrics import DLQ, E2E, MESSAGES, RETRIES
+from observability.tracing import configure_logging, trace_id, traced, validated_id
+from storage.moderation_postgres import DLQ_TOPIC, REQUEST_TOPIC
 from services import moderation
 
 logger = logging.getLogger(__name__)
@@ -53,10 +57,11 @@ async def claim_event(connection, event_id: UUID) -> bool:
     return claimed is not None
 
 
-async def process_event(connection, event: Event) -> None:
+async def process_event(pool, event: Event) -> None:
     try:
-        async with connection.transaction():
-            if not await claim_event(connection, event.event_id):
+        async with acquire_connection(pool) as connection:
+            if await connection.fetchval("SELECT 1 FROM processed_events WHERE event_id = $1", event.event_id):
+                MESSAGES.labels("duplicate").inc()
                 return
             task_item = await connection.fetchval(
                 "SELECT item_id FROM moderation_results WHERE id = $1 AND status = 'pending'",
@@ -65,28 +70,40 @@ async def process_event(connection, event: Event) -> None:
             if task_item != event.item_id:
                 raise PermanentModerationError("Pending task does not match the event")
             listing = await ListingRepository(connection).get_for_prediction(event.item_id)
-            if listing is None:
-                raise PermanentModerationError("Item not found")
-            try:
-                result = await moderation.evaluate(listing)
-            except (TimeoutError, TemporaryModerationError, PermanentModerationError):
-                raise
-            except Exception as exc:
-                logger.exception("Prediction failed for task %s", event.task_id)
-                raise PermanentModerationError("Prediction failed") from exc
+        if listing is None:
+            raise PermanentModerationError("Item not found")
+        try:
+            result = await moderation.evaluate_with_timeout(listing)
+        except (moderation.ModelTimedOut, moderation.ModelError) as exc:
+            raise TemporaryModerationError(str(exc)) from exc
+        except (TemporaryModerationError, PermanentModerationError):
+            raise
+        except Exception as exc:
+            logger.exception("Prediction failed for task %s", event.task_id)
+            raise PermanentModerationError("Prediction failed") from exc
+
+        async with acquire_connection(pool) as connection, connection.transaction():
+            if not await claim_event(connection, event.event_id):
+                MESSAGES.labels("duplicate").inc()
+                return
             open_item = await connection.fetchval(
                 "SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE", event.item_id,
             )
             if open_item is None:
                 raise PermanentModerationError("Item is closed or missing")
-            await connection.execute(
+            elapsed = await connection.fetchval(
                 """UPDATE moderation_results
-                   SET status = 'completed', is_violation = $2, processed_at = now()
-                   WHERE id = $1 AND status = 'pending'""",
+                   SET status = 'completed', is_violation = $2, processed_at = clock_timestamp()
+                   WHERE id = $1 AND status = 'pending'
+                   RETURNING EXTRACT(EPOCH FROM processed_at - created_at)::double precision""",
                 event.task_id, result,
             )
-    except DB_ERRORS as exc:
-        raise TemporaryModerationError("Database or prediction temporarily unavailable") from exc
+        if elapsed is not None:
+            E2E.observe(max(0, elapsed))
+            MESSAGES.labels("completed").inc()
+            logger.info("Completed moderation task %s", event.task_id)
+    except (*DB_ERRORS, DatabaseUnavailable) as exc:
+        raise TemporaryModerationError("Database temporarily unavailable") from exc
 
 
 async def handle_with_retry(process, event: Event) -> tuple[Exception | None, int]:
@@ -97,6 +114,7 @@ async def handle_with_retry(process, event: Event) -> tuple[Exception | None, in
         except TemporaryModerationError as exc:
             if attempt == MAX_ATTEMPTS - 1:
                 return exc, attempt + 1
+            RETRIES.inc()
             await asyncio.sleep(backoff_delay(attempt))
         except PermanentModerationError as exc:
             return exc, attempt + 1
@@ -118,41 +136,52 @@ async def send_dlq(producer, message, error: Exception, attempts: int) -> None:
         "partition": message.partition,
         "offset": message.offset,
     }
+    current = trace_id.get()
+    headers = [("trace_id", current.encode())] if current else []
     async with asyncio.timeout(8):
-        await producer.send_and_wait(DLQ_TOPIC, key=message.key, value=json.dumps(payload).encode())
+        await producer.send_and_wait(DLQ_TOPIC, key=message.key, value=json.dumps(payload).encode(), headers=headers)
+    DLQ.inc()
 
 
 async def handle_message(pool, producer, message) -> None:
+    raw = dict(getattr(message, "headers", ()) or ()).get("trace_id")
+    with traced(validated_id(raw.decode("ascii", errors="replace")) if raw else None):
+        await process_message(pool, producer, message)
+
+
+async def process_message(pool, producer, message) -> None:
     try:
         event = Event.model_validate_json(message.value)
         if message.key != str(event.item_id).encode():
             raise PermanentModerationError("Kafka key does not match item_id")
     except (ValidationError, PermanentModerationError):
         await send_dlq(producer, message, PermanentModerationError("Invalid event or key"), 1)
+        MESSAGES.labels("failed").inc()
         return
 
     async def process(event: Event) -> None:
-        try:
-            async with pool.acquire(timeout=5) as connection:
-                await process_event(connection, event)
-        except DB_ERRORS as exc:
-            raise TemporaryModerationError("Database temporarily unavailable") from exc
+        await process_event(pool, event)
 
     error, attempts = await handle_with_retry(process, event)
     if error is None:
         return
-    async with pool.acquire(timeout=5) as connection:
-        async with connection.transaction():
-            if not await claim_event(connection, event.event_id):
-                return
-            await connection.execute(
-                """UPDATE moderation_results
-                   SET status = 'failed', error_message = $3, processed_at = now()
-                   WHERE id = $1 AND item_id = $2 AND status = 'pending'""",
-                event.task_id, event.item_id, str(error),
-            )
-            # Сбой публикации откатывает failed и processed_events. Offset ещё не изменён.
-            await send_dlq(producer, message, error, attempts)
+    async with acquire_connection(pool) as connection, connection.transaction():
+        if not await claim_event(connection, event.event_id):
+            MESSAGES.labels("duplicate").inc()
+            return
+        elapsed = await connection.fetchval(
+            """UPDATE moderation_results
+               SET status = 'failed', error_message = $3, processed_at = clock_timestamp()
+               WHERE id = $1 AND item_id = $2 AND status = 'pending'
+               RETURNING EXTRACT(EPOCH FROM processed_at - created_at)::double precision""",
+            event.task_id, event.item_id, str(error),
+        )
+        # Failed publishing rolls back both the result and the deduplication record.
+        await send_dlq(producer, message, error, attempts)
+    if elapsed is not None:
+        E2E.observe(max(0, elapsed))
+    MESSAGES.labels("failed").inc()
+    logger.warning("Moderation task %s failed: %s", event.task_id, error)
 
 
 async def consume(pool, consumer, producer, stop: asyncio.Event) -> None:
@@ -168,22 +197,17 @@ async def consume(pool, consumer, producer, stop: asyncio.Event) -> None:
 
 
 async def main() -> None:
+    start_http_server(8001)
     stop = stop_on_signals()
     async with open_pool() as pool:
         while not stop.is_set():
-            consumer = AIOKafkaConsumer(
-                REQUEST_TOPIC,
-                bootstrap_servers=bootstrap_servers(),
-                group_id="moderation-worker",
-                enable_auto_commit=False,
-                auto_offset_reset="earliest",
-            )
+            consumer = consumer_client(REQUEST_TOPIC)
             try:
                 async with producer_client() as producer:
                     async with consumer:
                         logger.info("Moderation worker started")
                         await consume(pool, consumer, producer, stop)
-            except (KafkaError, *DB_ERRORS):
+            except (KafkaError, DatabaseUnavailable, *DB_ERRORS):
                 logger.warning("Worker interrupted; uncommitted messages will be retried", exc_info=True)
                 await wait_or_stop(stop, 2)
             finally:
@@ -191,5 +215,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging()
     asyncio.run(main())

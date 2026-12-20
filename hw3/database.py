@@ -1,39 +1,27 @@
-import logging
-import os
-from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-
-import asyncpg
 from fastapi import FastAPI, HTTPException, Request
 
-from storage.prediction_cache import PredictionCache, open_redis
-
-logger = logging.getLogger(__name__)
-DEFAULT_DATABASE_URL = "postgresql://postgres@localhost:5435/hw"
-
-
-def open_pool() -> asyncpg.Pool:
-    return asyncpg.create_pool(
-        os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL),
-        min_size=0,
-        max_size=10,
-        timeout=5,
-        command_timeout=5,
-    )
-
+from clients.postgres import DEFAULT_DATABASE_URL, DatabaseUnavailable, acquire_connection, open_pool
+from clients.redis import open_redis
+from observability.tracing import configure_logging
+from services.moderation import SyncModel, model_settings
+from storage.prediction_cache import ListingCache, PredictionCache
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI):
+    configure_logging()
     async with open_pool() as pool, open_redis() as redis:
         app.state.db_pool = pool
+        app.state.redis = redis
         app.state.prediction_cache = PredictionCache(redis)
+        app.state.listing_cache = ListingCache(redis)
+        app.state.sync_model = SyncModel(model_settings)
         yield
 
 
-async def get_connection(request: Request) -> AsyncIterator[asyncpg.Connection]:
+async def get_connection(request: Request):
     try:
-        async with request.app.state.db_pool.acquire(timeout=5) as connection:
+        async with acquire_connection(request.app.state.db_pool) as connection:
             yield connection
-    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
-        logger.exception("Database request failed")
-        raise HTTPException(status_code=500, detail="Internal server error") from exc
+    except DatabaseUnavailable as exc:
+        raise HTTPException(503, detail=str(exc)) from exc

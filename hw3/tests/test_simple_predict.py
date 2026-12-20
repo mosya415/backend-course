@@ -1,10 +1,11 @@
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import asyncpg
 from fastapi.testclient import TestClient
 import pytest
 
-from database import get_connection
 from main import app
 from services import moderation
 
@@ -15,16 +16,21 @@ def connection():
 
 
 @pytest.fixture
-def client(connection):
-    async def test_connection():
+def client(connection, listing_cache_stub, monkeypatch):
+    @asynccontextmanager
+    async def acquire(**_):
         yield connection
 
-    app.dependency_overrides[get_connection] = test_connection
-    try:
-        with TestClient(app) as client:
-            yield client
-    finally:
-        app.dependency_overrides.pop(get_connection, None)
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    connection.transaction = transaction
+    connection.fetchval.return_value = 42
+    with TestClient(app) as client:
+        monkeypatch.setattr(app.state, "db_pool", SimpleNamespace(acquire=acquire))
+        monkeypatch.setattr(app.state, "listing_cache", listing_cache_stub)
+        yield client
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,8 @@ import pytest_asyncio
 from database import DEFAULT_DATABASE_URL, get_connection
 from main import app
 from services import moderation
-from storage.prediction_cache import PredictionCache, get_prediction_cache
+from services.moderation import SyncModel, model_settings
+from storage.prediction_cache import ListingCache, PredictionCache, get_prediction_cache
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -85,8 +86,15 @@ def cache_stub():
     return cache
 
 
+@pytest.fixture
+def listing_cache_stub():
+    cache = AsyncMock(spec=ListingCache)
+    cache.get.return_value = None
+    return cache
+
+
 @pytest_asyncio.fixture
-async def db_client(db_connection, cache_stub, monkeypatch):
+async def db_client(db_connection, cache_stub, listing_cache_stub, monkeypatch):
     async def isolated_connection():
         yield db_connection
 
@@ -95,6 +103,8 @@ async def db_client(db_connection, cache_stub, monkeypatch):
         yield db_connection
 
     monkeypatch.setattr(app.state, "db_pool", SimpleNamespace(acquire=acquire), raising=False)
+    monkeypatch.setattr(app.state, "sync_model", SyncModel(model_settings), raising=False)
+    monkeypatch.setattr(app.state, "listing_cache", listing_cache_stub, raising=False)
     app.dependency_overrides[get_connection] = isolated_connection
     app.dependency_overrides[get_prediction_cache] = lambda: cache_stub
     try:

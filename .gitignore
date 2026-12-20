@@ -4,3 +4,6 @@ __pycache__/
 *.py[cod]
 
 logs/
+
+/hw3/load/item_ids.json
+/hw3/load/heavy_ids.json

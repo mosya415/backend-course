@@ -6,13 +6,15 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import asyncpg
 import pytest
+from prometheus_client import REGISTRY
 from aiokafka import TopicPartition
 from aiokafka.errors import KafkaConnectionError
 
 from jobs import moderation_worker as worker
 from jobs.moderation_monitor import STATS_SQL
-from jobs.outbox_cleanup import cleanup
+from jobs.outbox_cleanup import CLEANUP_LOCK, cleanup
 from jobs.outbox_relay import publish_batch
 from repositories.moderation_tasks import DLQ_TOPIC, REQUEST_TOPIC, enqueue
 from services import moderation
@@ -147,8 +149,12 @@ async def test_worker_retries_or_routes_to_dlq(
     monkeypatch.setattr(worker, "backoff_delay", lambda _: 0)
     message = build_message(payload, item.id)
 
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     await worker.handle_message(pool, broker, message)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == (status == "failed")
     assert prediction.call_count == attempts
     result = (await db_client.get(f"/moderation_result/{task_id}")).json()
     assert result["status"] == status
@@ -219,3 +225,58 @@ async def test_monitor_and_cleanup(db_connection, db_listing_factory):
     assert await cleanup(db_connection)
     assert await db_connection.fetchval("SELECT count(*) FROM outbox") == 0
     assert await db_connection.fetchval("SELECT count(*) FROM processed_events") == 1
+
+
+@pytest.mark.integration
+async def test_cleanup_does_nothing_while_other_session_holds_lock(
+    database_schema, db_connection, db_listing_factory,
+):
+    dsn, schema = database_schema
+    _, item = await db_listing_factory()
+    await enqueue(db_connection, item.id)
+    await db_connection.execute("UPDATE outbox SET published_at = now() - interval '2 days'")
+    await db_connection.execute(
+        "INSERT INTO processed_events VALUES ($1, now() - interval '8 days')", uuid4(),
+    )
+    owner = await asyncpg.connect(dsn, server_settings={"search_path": schema})
+    try:
+        await owner.execute("SELECT pg_advisory_lock($1::bigint)", CLEANUP_LOCK)
+        assert not await cleanup(db_connection)
+        assert await db_connection.fetchval("SELECT count(*) FROM outbox") == 1
+        assert await db_connection.fetchval("SELECT count(*) FROM processed_events") == 1
+        await owner.execute("SELECT pg_advisory_unlock($1::bigint)", CLEANUP_LOCK)
+        assert await cleanup(db_connection)
+        assert not await db_connection.fetchval("SELECT count(*) FROM outbox")
+        assert not await db_connection.fetchval("SELECT count(*) FROM processed_events")
+    finally:
+        await owner.close()
+
+
+@pytest.mark.integration
+async def test_trace_crosses_api_outbox_relay_worker(
+    db_connection, db_client, db_listing_factory, pool, broker, build_message,
+):
+    from observability.tracing import trace_id
+
+    _, item = await db_listing_factory()
+    expected = "trace-test-42"
+    response = await db_client.post("/async_predict", json={"item_id": item.id},
+                                    headers={"X-Request-ID": expected})
+    assert response.status_code == 202 and response.headers["X-Request-ID"] == expected
+    assert await db_connection.fetchval("SELECT trace_id FROM outbox") == expected
+    assert await publish_batch(db_connection, broker) == 1
+    outgoing = broker.send_and_wait.call_args.kwargs
+    assert outgoing["headers"] == [("trace_id", expected.encode())]
+    message = build_message(json.loads(outgoing["value"]), item.id)
+    message.headers = outgoing["headers"]
+    seen = []
+
+    async def evaluate(_):
+        seen.append(trace_id.get())
+        return False
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(moderation, "evaluate", evaluate)
+        await worker.handle_message(pool, broker, message)
+    assert seen == [expected]
+    assert trace_id.get() is None

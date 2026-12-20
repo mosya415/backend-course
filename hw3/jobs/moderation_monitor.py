@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 import asyncpg
 
-from database import open_pool
+from clients.postgres import open_pool
 from services.audit import append_json, log_path
 
 STATS_SQL = """

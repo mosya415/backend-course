@@ -6,8 +6,9 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Res
 from pydantic import BaseModel, ConfigDict, Field
 from redis.exceptions import RedisError
 
-from database import get_connection
+from database import DatabaseUnavailable, get_connection
 from repositories.moderation_tasks import TaskRepository, enqueue
+from storage.moderation_postgres import ModerationPostgres
 from storage.prediction_cache import PredictionCache, get_prediction_cache
 
 router = APIRouter()
@@ -38,9 +39,13 @@ async def async_predict(
 ) -> TaskAccepted:
     try:
         task_id = await enqueue(connection, payload.item_id)
+    except DatabaseUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
         logger.exception("Cannot enqueue moderation for item %s", payload.item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
+    if task_id is not None:
+        logger.info("Accepted task %s for item %s", task_id, payload.item_id)
     if task_id is None:
         raise HTTPException(status_code=404, detail="Item not found")
     return TaskAccepted(task_id=task_id)
@@ -54,7 +59,9 @@ async def moderation_result(
 ) -> dict:
     # Пул выдаёт соединение только на случай промаха, поэтому cache hit не идёт в БД.
     try:
-        result = await TaskRepository(request.app.state.db_pool, cache).get_result(task_id)
+        result = await TaskRepository(ModerationPostgres(request.app.state.db_pool), cache, request.app.state.listing_cache).get_result(task_id)
+    except DatabaseUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
         logger.exception("Cannot load result for task %s", task_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
@@ -70,10 +77,12 @@ async def close(
     cache: Annotated[PredictionCache, Depends(get_prediction_cache)],
 ) -> Response:
     try:
-        closed = await TaskRepository(request.app.state.db_pool, cache).close_item(item_id)
+        closed = await TaskRepository(ModerationPostgres(request.app.state.db_pool), cache, request.app.state.listing_cache).close_item(item_id)
     except RedisError as exc:
         logger.warning("Cannot invalidate results for item %s", item_id)
         raise HTTPException(status_code=503, detail="Result cache unavailable") from exc
+    except DatabaseUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
     except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
         logger.exception("Cannot close item %s", item_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc
